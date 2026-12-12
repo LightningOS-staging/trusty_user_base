@@ -76,27 +76,24 @@ endif
 # LTO
 ifneq (true,$(call TOBOOL,$(MODULE_DISABLE_LTO)))
 ifeq (true,$(call TOBOOL,$(USER_LTO_ENABLED)))
-MODULE_COMPILEFLAGS += \
-	-fvisibility=hidden \
-	-flto=thin \
-	-fsplit-lto-unit \
-
+MODULE_COMPILEFLAGS += $(GLOBAL_LTO_COMPILEFLAGS)
 endif
 
 # CFI
 MODULE_CFI_ENABLED := false
-# TODO(192512327): Re-enable CFI for Rust modules
-ifeq ($(call TOBOOL,$(MODULE_IS_RUST)),false)
 ifneq (true,$(call TOBOOL,$(MODULE_DISABLE_CFI)))
 ifeq (true,$(call TOBOOL,$(CFI_ENABLED)))
 MODULE_CFI_ENABLED := true
 endif
 
 ifdef USER_CFI_ENABLED
+ifeq (no_rust,$(USER_CFI_ENABLED))
+MODULE_CFI_ENABLED := $(if $(filter true,$(call TOBOOL,$(MODULE_IS_RUST))),false,true)
+else
 MODULE_CFI_ENABLED := $(call TOBOOL,$(USER_CFI_ENABLED))
-endif
+endif # USER_CFI_ENABLED == no_rust
+endif # defined(USER_CFI_ENABLED)
 endif # !MODULE_DISABLE_CFI
-endif
 
 ifeq (true,$(call TOBOOL,$(MODULE_CFI_ENABLED)))
 MODULE_COMPILEFLAGS += \

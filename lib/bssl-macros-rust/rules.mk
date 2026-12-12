@@ -1,4 +1,4 @@
-# Copyright (C) 2022 The Android Open Source Project
+# Copyright (C) 2026 The Android Open Source Project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,11 +17,11 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
 
 MODULE := $(LOCAL_DIR)
 
-MODULE_SRCS += \
-	$(LOCAL_DIR)/../main.c \
+BSSL_SRC_DIR := external/boringssl/src
+BSSL_RUST_DIR := $(BSSL_SRC_DIR)/rust/bssl-macros
 
-MODULE_DEPS += \
-	trusty/kernel/lib/unittest \
-	trusty/kernel/lib/shared/device_tree/client/kernel \
+MODULE_SRCS := $(BSSL_RUST_DIR)/src/lib.rs
 
-include make/module.mk
+MODULE_CRATE_NAME := bssl_macros
+
+include make/library.mk

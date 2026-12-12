@@ -1,4 +1,4 @@
-# Copyright (C) 2022 The Android Open Source Project
+# Copyright (C) 2026 The Android Open Source Project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,20 +17,16 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
 
 MODULE := $(LOCAL_DIR)
 
-MANIFEST := $(LOCAL_DIR)/manifest.json
+MODULE_RUST_EDITION := 2021
+MODULE_CRATE_NAME := dice_aidl
 
-MODULE_CONSTANTS := $(LOCAL_DIR)/device_tree_consts.json
+# This AIDL module is currently configured to generate Rust target bindings
+# exclusively, supporting VM-bound services.
+MODULE_AIDL_LANGUAGE := rust
 
-MODULE_SRCS += \
-	$(LOCAL_DIR)/main.cpp \
+MODULE_AIDL_PACKAGE := android/trusty/dice
 
-MODULE_LIBRARY_DEPS += \
-	trusty/user/base/lib/libc-trusty \
-	trusty/user/base/lib/libstdc++-trusty \
-	trusty/user/base/lib/unittest \
-	trusty/user/base/lib/vmm_obj \
-	trusty/user/base/interface/device_tree \
-	frameworks/native/libs/binder/trusty \
-	trusty/kernel/lib/shared/device_tree/service \
+MODULE_AIDLS := \
+    $(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/IDice.aidl
 
-include make/trusted_app.mk
+include make/aidl.mk

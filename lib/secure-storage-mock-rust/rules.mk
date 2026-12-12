@@ -1,4 +1,4 @@
-# Copyright (C) 2022 The Android Open Source Project
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,19 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-#
 
 LOCAL_DIR := $(GET_LOCAL_DIR)
 
 MODULE := $(LOCAL_DIR)
 
-MODULE_AIDL_PACKAGE := com/android/trusty/device_tree
+MODULE_SRCS := $(LOCAL_DIR)/src/lib.rs
 
-MODULE_AIDLS := \
-	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/IDeviceTree.aidl \
-	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/INodeIterator.aidl \
-	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/INode.aidl \
-	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/IPropIterator.aidl \
-	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/Property.aidl \
+MODULE_RUST_EDITION := 2021
+MODULE_CRATE_NAME := secure_storage_mock
 
-include make/aidl.mk
+MODULE_LIBRARY_DEPS += \
+	trusty/user/base/interface/secure_storage/rust \
+	$(call FIND_CRATE,log) \
+
+include make/library.mk

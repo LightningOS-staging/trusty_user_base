@@ -502,6 +502,10 @@ TEST(IPC_LOCAL, DISABLED_WITH_COVERAGE(port_create)) {
     char path[MAX_PORT_PATH_LEN];
     handle_t ports[MAX_USER_HANDLES];
 
+    for (unsigned int i = 0; i < first_free_handle_index; i++) {
+        ports[i] = INVALID_IPC_HANDLE;
+    }
+
     /* create maximum number of ports */
     for (i = first_free_handle_index; i < MAX_USER_HANDLES - 1; i++) {
         sprintf(path, "%s.port.%s%d", SRV_PATH_BASE, "test", i);
@@ -552,6 +556,10 @@ TEST(IPC_LOCAL, DISABLED_WITH_COVERAGE(wait_on_port)) {
     uevent_t event;
     char path[MAX_PORT_PATH_LEN];
     handle_t ports[MAX_USER_HANDLES];
+
+    for (unsigned int i = 0; i < first_free_handle_index; i++) {
+        ports[i] = INVALID_IPC_HANDLE;
+    }
 
     /* create maximum number of ports */
     for (unsigned int i = first_free_handle_index; i < MAX_USER_HANDLES; i++) {
@@ -1026,17 +1034,17 @@ TEST(IPC_LOCAL, DISABLED_WITH_COVERAGE(accept_negative)) {
     EXPECT_EQ(NO_ERROR, rc, "close channnel")
 }
 
-/*
- * Disabled per b/140836874 - believed to be a race in the test code, not
- * in IPC.
- */
-TEST(IPC_LOCAL, DISABLED_accept) {
+TEST(IPC_LOCAL, accept) {
     int rc, rc1;
     uevent_t event;
     char path[MAX_PORT_PATH_LEN];
     handle_t ports[MAX_USER_HANDLES];
     uuid_t peer_uuid = UUID_INITIAL_VALUE(peer_uuid);
     uuid_t zero_uuid = UUID_INITIAL_VALUE(zero_uuid);
+
+    for (unsigned int i = 0; i < first_free_handle_index; i++) {
+        ports[i] = INVALID_IPC_HANDLE;
+    }
 
     /* create maximum number of ports */
     for (unsigned int i = first_free_handle_index; i < MAX_USER_HANDLES; i++) {
@@ -1052,12 +1060,27 @@ TEST(IPC_LOCAL, DISABLED_accept) {
     /* poke connect service to initiate connections to us */
     sprintf(path, "%s.srv.%s", SRV_PATH_BASE, "connect");
     rc = connect(path, IPC_CONNECT_WAIT_FOR_PORT);
+
+    /*
+     * It is expected to fail because we do not have any room for handles. The
+     * failure happens after the server accepts the connection, but since we
+     * cannot get a client handle for this connection, we can't send the
+     * tipc_test_connect_msg message. When the server detects that the
+     * connection was closed without sending the expected message, it will
+     * continue connecting to the hardcoded port range FIRST_FREE_HANDLE to
+     * MAX_USER_HANDLES - 1. If first_free_handle_index is grater than
+     * FIRST_FREE_HANDLE, which it the case for the
+     * qemu-generic-arm64-fuzz-test-debug target, this will cause the test to
+     * run slower than expected, but with the 10 second timeout below, it
+     * should still pass.
+     */
+    EXPECT_EQ(rc, ERR_NO_RESOURCES, "connect to connect service 1");
     if (rc >= 0)
         close((handle_t)rc);
 
     /* handle incoming connections */
     for (unsigned int i = first_free_handle_index; i < MAX_USER_HANDLES; i++) {
-        rc = wait_any(&event, 1000);
+        rc = wait_any(&event, 10000);
         EXPECT_EQ(NO_ERROR, rc, "accept test");
         EXPECT_EQ(IPC_HANDLE_POLL_READY, event.event, "accept test");
 
@@ -1078,18 +1101,26 @@ TEST(IPC_LOCAL, DISABLED_accept) {
     /* free 1 handle  so we have room and repeat test */
     rc = close(ports[first_free_handle_index]);
     EXPECT_EQ(NO_ERROR, 0, "close accept test");
-    ports[2] = INVALID_IPC_HANDLE;
+    ports[first_free_handle_index] = INVALID_IPC_HANDLE;
 
     /* poke connect service to initiate connections to us */
     sprintf(path, "%s.srv.%s", SRV_PATH_BASE, "connect");
     rc = connect(path, IPC_CONNECT_WAIT_FOR_PORT);
-    if (rc >= 0)
+    EXPECT_GE(rc, 0, "connect to connect service 2");
+    if (rc >= 0) {
+        struct tipc_test_connect_msg msg = {
+                .start_port_index = first_free_handle_index + 1,
+                .end_port_index = MAX_USER_HANDLES - 1,
+        };
+        rc1 = tipc_send1((handle_t)rc, &msg, sizeof(msg));
+        EXPECT_EQ(sizeof(msg), rc1, "send connect msg");
         close((handle_t)rc);
+    }
 
     /* handle incoming connections */
     for (unsigned int i = first_free_handle_index; i < MAX_USER_HANDLES - 1;
          i++) {
-        rc = wait_any(&event, 3000);
+        rc = wait_any(&event, 10000);
         EXPECT_EQ(NO_ERROR, rc, "accept test");
         EXPECT_EQ(IPC_HANDLE_POLL_READY, event.event, "accept test");
 
@@ -1140,8 +1171,16 @@ TEST(ipc, accept2) {
     /* poke connect service to initiate connections to us */
     sprintf(path, "%s.srv.%s", SRV_PATH_BASE, "connect");
     rc = connect(path, IPC_CONNECT_WAIT_FOR_PORT);
-    if (rc >= 0)
+    EXPECT_GE(rc, 0, "connect to connect service");
+    if (rc >= 0) {
+        struct tipc_test_connect_msg msg = {
+                .start_port_index = first_free_handle_index,
+                .end_port_index = first_free_handle_index,
+        };
+        rc1 = tipc_send1((handle_t)rc, &msg, sizeof(msg));
+        EXPECT_EQ(sizeof(msg), rc1, "send connect msg");
         close((handle_t)rc);
+    }
 
     /* handle one incoming connection */
     rc = wait(port, &event, 3000);
@@ -1857,6 +1896,352 @@ abort_test:
     close(hset3);
 }
 
+TEST(IPC_LOCAL, hset_add_deeply_nested) {
+    int rc;
+    handle_t hsets[128];
+    size_t min_hsets_created = MIN(50, countof(hsets));
+    size_t min_hsets_added = 7;
+    size_t max_hsets_added = countof(hsets) - 1;
+    size_t hsets_created = 0;
+    size_t hsets_added_top_down = 0;
+    size_t hsets_added_bottom_up = 0;
+    size_t hsets_mixed_top_down = 0;
+    size_t hsets_mixed_bottom_up = 0;
+    size_t hsets_added_mixed = 0;
+    bool nesting_limit_hit = false;
+    uevent_t evt = {
+            .event = ~0U,
+            .cookie = NULL,
+    };
+
+    for (size_t i = 0; i < countof(hsets); i++) {
+        hsets[i] = handle_set_create();
+        if (hsets[i] < 0) {
+            if (hsets[i] != ERR_NO_RESOURCES) {
+                EXPECT_GE_ZERO((int)hsets[i], "create handle set %zu", i);
+            }
+            break;
+        }
+        hsets_created++;
+    }
+    EXPECT_GE(hsets_created, min_hsets_created,
+              "at least %zu hsets should be created", min_hsets_created);
+
+    /*
+     * Create a chain of handle sets linked in top down order.
+     * hsets[0] -> hsets[1] -> hsets[2] -> ... -> hsets[hsets_added_top_down]
+     */
+    for (size_t i = 0; i < hsets_created - 1; i++) {
+        /* Add hsets[i + 1] to hsets[i]. This does not create a cycle. */
+        evt.handle = hsets[i + 1];
+        rc = handle_set_ctrl(hsets[i], HSET_ADD, &evt);
+        if (rc == ERR_RECURSE_TOO_DEEP) {
+            nesting_limit_hit = true;
+            break;
+        }
+        EXPECT_EQ(0, rc, "add hset %zu to hset %zu", i + 1, i);
+        if (rc != 0)
+            break;
+        hsets_added_top_down++;
+    }
+    EXPECT_GE(hsets_added_top_down, min_hsets_added,
+              "at least %zu hsets should be added", min_hsets_added);
+    EXPECT_LE(hsets_added_top_down, max_hsets_added,
+              "at most %zu hsets should be added", max_hsets_added);
+
+    /*
+     * Trigger a notify traversal by calling HSET_MOD on the deepest entry in
+     * the chain. The kernel currently triggers an unconditional notify on all
+     * entries in the handle set when HSET_MOD is called. If this changes then
+     * this test will need to change to add a real event to the handle set to
+     * get the same effect.
+     */
+    evt.handle = hsets[hsets_added_top_down];
+    rc = handle_set_ctrl(hsets[hsets_added_top_down - 1], HSET_MOD, &evt);
+    EXPECT_EQ(0, rc, "hset mod top down");
+
+    for (size_t i = 1; i < hsets_added_top_down + 1; i++) {
+        /*
+         * Add hsets[i - [0..i-1]] to hsets[i]. Each one of these would create a
+         * cycle and must therefore be rejected.
+         */
+        for (size_t j = 0; j < i; j++) {
+            evt.handle = hsets[j];
+            rc = handle_set_ctrl(hsets[i], HSET_ADD, &evt);
+            EXPECT_EQ(ERR_INVALID_ARGS, rc,
+                      "add hset %zu to hset %zu (creates cycle)", j, i);
+        }
+    }
+
+    for (size_t i = 0; i < hsets_added_top_down - 1; i++) {
+        /*
+         * Add hsets[[(i + 2)..(hsets_added_top_down - 1)]] to hsets[i]. The
+         * same handle set can be added to multiple handle sets as long as it
+         * it does not create a cycle or add the same handle (dup is allowed)
+         * to the same handle set.
+         */
+        for (size_t j = i + 2; j < hsets_added_top_down; j++) {
+            evt.handle = hsets[j];
+            rc = handle_set_ctrl(hsets[i], HSET_ADD, &evt);
+            EXPECT_EQ(0, rc, "add hset %zu to hset %zu (no cycle)", j, i);
+        }
+    }
+
+    /*
+     * Trigger a notify traversal by calling HSET_MOD on the deepest entry in
+     * the chain. The kernel currently triggers an unconditional notify on all
+     * entries in the handle set when HSET_MOD is called. If this changes then
+     * this test will need to change to add a real event to the handle set to
+     * get the same effect.
+     */
+    evt.handle = hsets[hsets_added_top_down];
+    rc = handle_set_ctrl(hsets[hsets_added_top_down - 1], HSET_MOD, &evt);
+    EXPECT_EQ(0, rc, "hset mod top down with duplicate paths");
+
+    for (size_t i = 0; i < hsets_added_top_down; i++) {
+        /*
+         * Remove hsets[i + 1] from hsets[i] so we can test adding again in the
+         * opposite direction.
+         */
+        evt.handle = hsets[i + 1];
+        rc = handle_set_ctrl(hsets[i], HSET_DEL, &evt);
+        EXPECT_EQ(0, rc, "remove hset %zu from hset %zu", i + 1, i);
+    }
+
+    for (size_t i = 1; i < hsets_added_top_down; i++) {
+        /*
+         * Remove hsets[i - [0..i-1]] from hsets[i]. Each one of these should
+         * have been added in the previous loop and therefore also fail the
+         * removal.
+         */
+        for (size_t j = 0; j < i; j++) {
+            evt.handle = hsets[j];
+            rc = handle_set_ctrl(hsets[i], HSET_DEL, &evt);
+            EXPECT_EQ(ERR_NOT_FOUND, rc,
+                      "remove hset %zu from hset %zu (was cycle)", j, i);
+        }
+    }
+
+    for (size_t i = 0; i < hsets_added_top_down - 1; i++) {
+        /*
+         * Remove hsets[[(i + 2)..(hsets_added_top_down - 1)]] from hsets[i].
+         */
+        for (size_t j = i + 2; j < hsets_added_top_down; j++) {
+            evt.handle = hsets[j];
+            rc = handle_set_ctrl(hsets[i], HSET_DEL, &evt);
+            EXPECT_EQ(0, rc, "remove hset %zu from hset %zu (was not cycle)", j,
+                      i);
+        }
+    }
+
+    /*
+     * Now link them in the other direction. In when we add the handle sets in
+     * top down order, the handle set we add is empty, which makes the cycle
+     * detection trivial. When we add them in bottom up order, the handle set
+     * we add is not empty and we must traverse the entire chain to detect a
+     * cycle. This can cause a stack overflow if the checks is using recursion
+     * without a nesting limit.
+     *
+     * Create a chain of handle sets linked in bottom up order.
+     * hsets[0] <- hsets[1] <- hsets[2] <- ... <- hsets[hsets_added_bottom_up]
+     */
+    for (size_t i = 0; i < hsets_created - 1; i++) {
+        /* Add hsets[i] to hsets[i + 1]. This does not create a cycle. */
+        evt.handle = hsets[i];
+        rc = handle_set_ctrl(hsets[i + 1], HSET_ADD, &evt);
+        if (rc == ERR_RECURSE_TOO_DEEP) {
+            nesting_limit_hit = true;
+            break;
+        }
+        EXPECT_EQ(0, rc, "add hset %zu to hset %zu", i, i + 1);
+        if (rc != 0)
+            break;
+        hsets_added_bottom_up++;
+    }
+    EXPECT_GE(hsets_added_bottom_up, min_hsets_added,
+              "at least %zu hsets should be added", min_hsets_added);
+    EXPECT_LE(hsets_added_bottom_up, max_hsets_added,
+              "at most %zu hsets should be added", max_hsets_added);
+    EXPECT_EQ(
+            hsets_added_top_down, hsets_added_bottom_up,
+            "If there is a nesting limit it should be the same regardless of the order of addition");
+
+    for (size_t i = 0; i < hsets_added_bottom_up - 1; i++) {
+        /*
+         * Add hsets[[(i + 1)..(hsets_added_bottom_up - 1)]] to hsets[i]. Each
+         * one of these would create a cycle and must therefore be rejected.
+         */
+        for (size_t j = i + 1; j < hsets_added_bottom_up; j++) {
+            evt.handle = hsets[j];
+            rc = handle_set_ctrl(hsets[i], HSET_ADD, &evt);
+            EXPECT_EQ(ERR_INVALID_ARGS, rc,
+                      "add hset %zu to hset %zu (creates cycle)", j, i);
+        }
+    }
+
+    /*
+     * Trigger a notify traversal by calling HSET_MOD on the deepest entry in
+     * the chain. The kernel currently triggers an unconditional notify on all
+     * entries in the handle set when HSET_MOD is called. If this changes then
+     * this test will need to change to add a real event to the handle set to
+     * get the same effect.
+     *
+     * If hsets_added_bottom_up is equal to hsets_added_top_down then this
+     * should have the same effect as the previous HSET_MOD call, but we test
+     * it anyway to be more thorough. If hsets_added_bottom_up greater than
+     * equal to hsets_added_top_down, the test will already have been marked as
+     * a failure, but this test is then useful to verify that there is no stack
+     * overflow in the more deeply nested chain.
+     */
+    evt.handle = hsets[0];
+    rc = handle_set_ctrl(hsets[1], HSET_MOD, &evt);
+    EXPECT_EQ(0, rc, "hset mod bottom up");
+
+    for (size_t i = 0; i < hsets_added_bottom_up; i++) {
+        /*
+         * Remove hsets[i] from hsets[i + 1] so we can test adding again in a
+         * different order.
+         */
+        evt.handle = hsets[i];
+        rc = handle_set_ctrl(hsets[i + 1], HSET_DEL, &evt);
+        EXPECT_EQ(0, rc, "remove hset %zu from hset %zu", i, i + 1);
+    }
+
+    for (size_t i = 0; i < hsets_added_bottom_up; i++) {
+        /*
+         * Remove hsets[[(i + 1)..(hsets_added_bottom_up - 1)]] from hsets[i].
+         * Each one of these should have been failed to be added in the previous
+         * loop and therefore also fail the removal.
+         */
+        for (size_t j = i + 1; j < hsets_added_bottom_up; j++) {
+            evt.handle = hsets[j];
+            rc = handle_set_ctrl(hsets[i], HSET_DEL, &evt);
+            EXPECT_EQ(ERR_NOT_FOUND, rc,
+                      "remove hset %zu from hset %zu (was cycle)", j, i);
+        }
+    }
+
+    ASSERT_GT(hsets_added_top_down, 1, "hsets_added_top_down should be > 1");
+    ASSERT_GT(hsets_added_bottom_up, 1, "hsets_added_bottom_up should be > 1");
+    /*
+     * Remove one element from each chain to make sure we don't hit the same
+     * nesting limit again for the mixed case.
+     */
+    hsets_mixed_top_down = hsets_added_top_down - 1;
+    hsets_mixed_bottom_up = hsets_added_bottom_up - 1;
+    if (hsets_mixed_top_down + 1 + hsets_mixed_bottom_up + 1 > hsets_created) {
+        /*
+         * We can't test the mixed case with more handle sets than we have.
+         * Scale one of the chains back, or both if needed to make sure we
+         * have at least one of each.
+         */
+        hsets_mixed_bottom_up = hsets_created - hsets_mixed_top_down - 2;
+        if (hsets_mixed_bottom_up == 0) {
+            hsets_mixed_bottom_up++;
+            hsets_mixed_top_down--;
+        }
+    }
+    ASSERT_GE(hsets_mixed_top_down, 1, "hsets_mixed_top_down should be >= 1");
+    ASSERT_GE(hsets_mixed_bottom_up, 1, "hsets_mixed_bottom_up should be >= 1");
+
+    /*
+     * Create a top down chain shorter than we created before.
+     * hsets[0] -> hsets[1] -> hsets[2] -> ... -> hsets[hsets_mixed_top_down]
+     */
+    for (size_t i = 0; i < hsets_mixed_top_down; i++) {
+        /* Add hsets[i + 1] to hsets[i]. This does not create a cycle. */
+        evt.handle = hsets[i + 1];
+        rc = handle_set_ctrl(hsets[i], HSET_ADD, &evt);
+        EXPECT_EQ(0, rc, "add hset %zu to hset %zu", i + 1, i);
+        if (rc != 0)
+            break;
+        hsets_added_mixed++;
+    }
+    EXPECT_EQ(hsets_added_mixed, hsets_mixed_top_down,
+              "hsets_added_mixed should not hit a limited yet");
+
+    /*
+     * Create a bottom up chain shorter than we created before.
+     * hsets[hsets_mixed_top_down + 1] <- hsets[hsets_mixed_top_down + 2] <-
+     *     ... <- hsets[hsets_mixed_top_down + hsets_mixed_bottom_up + 1]
+     */
+    for (size_t i = hsets_mixed_top_down + 1;
+         i < hsets_mixed_top_down + 1 + hsets_mixed_bottom_up; i++) {
+        /* Add hsets[i] to hsets[i + 1]. This does not create a cycle. */
+        evt.handle = hsets[i];
+        rc = handle_set_ctrl(hsets[i + 1], HSET_ADD, &evt);
+        EXPECT_EQ(0, rc, "add hset %zu to hset %zu", i, i + 1);
+        if (rc != 0)
+            break;
+        hsets_added_mixed++;
+    }
+    EXPECT_EQ(hsets_added_mixed, hsets_mixed_top_down + hsets_mixed_bottom_up,
+              "hsets_added_mixed should not hit a limited yet");
+
+    /*
+     * Try to link the two chains together. Either side is less than the nesting
+     * limit we encountered before, but together they are greater so it should
+     * be rejected (assuming there is a nesting limit).
+     *
+     * Add,
+     * hsets[hsets_mixed_top_down] ->
+     *     hsets[hsets_mixed_top_down + hsets_mixed_bottom_up + 1]
+     *
+     * which would result in:
+     * hsets[0] -> hsets[1] -> hsets[2] -> ... ->
+     *     hsets[hsets_mixed_top_down] ->
+     *     hsets[hsets_mixed_top_down + hsets_mixed_bottom_up + 1] ->
+     *     hsets[hsets_mixed_top_down + hsets_mixed_bottom_up] ->
+     *     hsets[hsets_mixed_top_down + hsets_mixed_bottom_up - 1] -> ... ->
+     *     hsets[hsets_mixed_top_down + 1]
+     */
+    evt.handle = hsets[hsets_mixed_top_down + hsets_mixed_bottom_up + 1];
+    rc = handle_set_ctrl(hsets[hsets_mixed_top_down], HSET_ADD, &evt);
+    if (nesting_limit_hit) {
+        EXPECT_EQ(ERR_RECURSE_TOO_DEEP, rc,
+                  "add hset %zu to hset %zu (nesting limit)",
+                  hsets_mixed_top_down + hsets_mixed_bottom_up + 1,
+                  hsets_mixed_top_down);
+    } else {
+        EXPECT_EQ(0, rc, "add hset %zu to hset %zu",
+                  hsets_mixed_top_down + hsets_mixed_bottom_up + 1,
+                  hsets_mixed_top_down);
+    }
+    if (rc == 0) {
+        hsets_added_mixed++;
+        /*
+         * If the mixed case succeeded in creating a single chain, then that
+         * chain should not be longer than the chains we created in either of
+         * the top down or bottom up cases.
+         */
+        EXPECT_LE(hsets_added_mixed, hsets_added_top_down,
+                  "mixed chain should not be longer than the top down chain");
+        EXPECT_LE(hsets_added_mixed, hsets_added_bottom_up,
+                  "mixed chain should not be longer than the bottom up chain");
+    }
+
+    /*
+     * Trigger a notify traversal by calling HSET_MOD on the deepest entry in
+     * the chain. The kernel currently triggers an unconditional notify on all
+     * entries in the handle set when HSET_MOD is called. If this changes then
+     * this test will need to change to add a real event to the handle set to
+     * get the same effect.
+     *
+     * If the kernel consistently enforces a consistent handle set nesting limit
+     * regardless of the order of addition, then this check should be the same
+     * as the previous HSET_MOD calls. We test it again anyway in case the
+     * kernel is inconsistent, and to be more thorough.
+     */
+    evt.handle = hsets[hsets_mixed_top_down + 1];
+    rc = handle_set_ctrl(hsets[hsets_mixed_top_down + 2], HSET_MOD, &evt);
+    EXPECT_EQ(0, rc, "hset mod mixed");
+
+test_abort:
+    for (size_t i = 0; i < hsets_created; i++) {
+        close(hsets[i]);
+    }
+}
+
 TEST(IPC_LOCAL, hset_add_duplicate) {
     int rc;
     handle_t hset1;
@@ -2033,6 +2418,10 @@ abort_test:
 TEST(IPC_LOCAL, DISABLED_WITH_COVERAGE(dup_no_resources)) {
     int rc;
     handle_t hsets[MAX_USER_HANDLES];
+
+    for (unsigned int i = 0; i < first_free_handle_index; i++) {
+        hsets[i] = INVALID_IPC_HANDLE;
+    }
 
     /* create maximum number of handle sets */
     for (unsigned int i = first_free_handle_index; i < MAX_USER_HANDLES; i++) {
